@@ -6,10 +6,10 @@
 #   * browser half (`dsh.client`, exports "./client") — the camera button in the
 #     composer tool row and the image row for the screenshot tool call.
 #
-# Install into the active profile with an absolute path:
-#   plugin_manager { action: "install_bundle", target: "E:\\GAME\\Kingdom Rush6\\dsh-screenshot-plugin" }
+# Install into the active profile from this checkout. The `file:` prefix matters:
+#   plugin_manager { action: "install_bundle", target: "file:C:/path/to/dsh-screenshot-win" }
 # or the CLI equivalent:
-#   dsh plugin --profile web add link:"E:\GAME\Kingdom Rush6\dsh-screenshot-plugin"
+#   dsh plugin --profile web add file:"C:/path/to/dsh-screenshot-win"
 - insert:
     - id: dsh-screenshot-win
       name: 'dsh-screenshot-win'

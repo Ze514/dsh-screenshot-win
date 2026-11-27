@@ -59,41 +59,82 @@
         routes: true                # 是否挂载浏览器半用的 HTTP 路由
 ```
 
+## 兼容性与加固（对 0.2.2-rc.5 实测）
+
+本机安装的是 `@deepseek-ai/dsh@0.2.2-rc.5`（Electron 44.7.0 / Node 24.21.0），据此逐项核对：
+
+- **宿主侧接口都在**：`ctx.tools.register` / `defineTool`（该版本要求工具必须声明 `output { schema, render }`，本插件已具备）、`webServer.register({ kind: 'prefix', path, handler })`、`attachments.saveImage({ data, mediaType, name })`（返回 `attachmentId/mediaType/bytes/width/height`）、`ctx.get('agents')` / `ctx.get('clientModules')`；`Agent.ctx`、`Session.header.cwd` 均存在。
+- **客户端槽位可用**：`conversation.input.left`（list，需 `id`，`order` 可选）与 `tool.call.toolview`（keyed，需 `key`）都在该版本的插槽目录里；`inputActions` / `sessionId` 是 `conversation.input.left` 的标准 props。
+- **修掉一个真实缺陷**：原实现给 `tool.call.toolview` 声明了 `children: { 'tool.call.images': ... }`。该子槽**只能由一个 entry 声明**，而自带的 `read_image` 工具行（`dsh-client-ui-tool` 的 `read-image-toolview`）已经声明它——两者同时挂载时 `SlotCore.register` 会抛 `slot "tool.call.images" is already declared`，`slots.inject` 又把这种同步异常抛出，结果是**整个浏览器半加载失败**（相机按钮和工具行一起消失）。现在工具行改用 owner 自带的 `loadImage` 直接渲染图片，不再声明这个子槽。
+- **注册失败被隔离**：每个槽位各自 try/catch。`slots.inject` 会把工厂内的同步注册错误抛出来，隔离后单个入口出问题只影响它自己。
+- **`createDrafts` 的第三参**：该版本签名是 `createDrafts(sessionId, files, uploadImages)`。本插件按 Session 快照解析（普通会话 = `subagent === null` → 上传，subagent 续接 → 内联字节），与自带输入框的判断一致。
+- **版本门禁**：这一线 DSH **没有** `dsh.compatibility` 字段，真正生效的是 `package.json` 的 `engines.dsh`。已声明 `">=0.2.2-rc.1 <0.3.0"`：0.2.2 全线通过，0.3 及以上会被插件管理器明确拒绝（而不是装完才白屏）。用该版本自带的 `evaluatePluginCompatibility` 验证过边界。`os` 仍是 `["win32"]`；Node 要求 `^22.19.0 || >=24.0.0`（本机 24.21.0 满足）。
+- **已装进 `web` profile 并在重启后验证**：`plugin_manager action=install_bundle target="file:C:/path/to/dsh-screenshot-win"` 装入（`0.1.1`，已在 `bundles` 里启用）；重启后 `plugin_manager list_plugins` 里该 entry 是 `fiberPhase: active`，`/dsh-screenshot-win/status` 返回 200、`client.advertised=true`（客户端 bundle 已进入启动图），`GET /windows` 与 `POST /capture`（screen 模式）都实测通过并真的落盘了一张 PNG。页面里的相机按钮/工具行属于浏览器半，需要登录态页面才能确认，本环境没有带 token 的页面入口，未做目视确认。
+
 ## 安装
 
-### 方式 A：插件管理器 / 插件市场（标准做法）
+### 方式 A：插件管理器（标准做法）
+
+**给 `file:` 前缀的路径**，不要只给目录：
 
 ```
-plugin_manager action=install_bundle target="E:\GAME\Kingdom Rush6\dsh-screenshot-plugin"
+plugin_manager action=install_bundle target="file:C:/path/to/dsh-screenshot-win"
 ```
+
+原因：只写目录路径时，pnpm 会把它记成 `link:`（指向本仓库的符号链接）。宿主半随后从真实路径
+`C:\path\to\dsh-screenshot-win\lib\index.js` 加载，而 DSH 的运行时解析只覆盖 profile 与安装目录两处锚点，
+链接出去的目录里既没有 `node_modules/@deepseek-ai/*`、也不在解析范围内，激活就会失败：
+`Cannot find package '@deepseek-ai/dsh-tools'`。加上 `file:` 后 pnpm 把包复制/硬链进
+`<profile>/node_modules/dsh-screenshot-win`，解析即恢复正常（本机已实测）。
+
+已经装成 `link:` 的情况下，先 `remove_bundle` 再以 `file:` 重装即可。
 
 装好后在 DSH 的「插件」页面里会出现这一项：卡片上的开关就是**启用/关闭**，进入详情页右侧的垃圾桶是**卸载**（卸载会把它从 profile 的 `dependencies` 里摘掉）。这两件事都由插件管理器改 profile 清单完成，不需要手工编辑。
 
-### 方式 B：手工把它接成 profile bundle（本机当前采用）
+> 装完需要**重启应用**才会加载新的模块世代：安装器在当时那一次激活里可能仍按旧布局报错，
+> 之后切换开关也不会重算；重启后再看「插件」页面或 `/dsh-screenshot-win/status`。
 
-本机 `desktop` profile 的 pnpm 安装被 profile 既有的供应链策略拦住
-（`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`，涉及 `@openviking/dsh-memory-plugin@0.5.19`，与本插件无关），
-且 CLI 拒绝操作 Electron 托管的 profile（`profile "desktop" is managed exclusively by the Electron application`）。
-所以本机用与插件管理器**同样的数据结构**手工接上，三步：
+### 方式 B：手工把它接成 profile bundle（安装被拦时的退路）
 
-1. 目录联接：`C:\Users\lsnnn\.dsh\profiles\desktop\node_modules\dsh-screenshot-win` → 本目录；
-2. `C:\Users\lsnnn\.dsh\profiles\desktop\package.json`：
-   在 `dependencies` 里加 `"dsh-screenshot-win": "link:E:/GAME/Kingdom Rush6/dsh-screenshot-plugin"`，
+如果某个 profile 的 pnpm 安装被供应链策略拦住（例如 `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`），
+或该 profile 由 Electron 应用独占管理、CLI 拒绝操作，可以手工接上。下面 `<profile>` 是 profile 名、
+`<checkout>` 是本仓库目录、`<home>` 是 `$env:USERPROFILE\.dsh`（可用环境变量 `DSH_HOME` 覆盖）：
+
+1. **复制**本仓库到 `<home>\profiles\<profile>\node_modules\dsh-screenshot-win`（不要做目录联接或符号链接：链接出去的包不在 DSH 的运行时解析范围内，宿主半会报 `Cannot find package '@deepseek-ai/dsh-tools'`；改了代码要重新复制）；
+2. `<home>\profiles\<profile>\package.json`：
+   在 `dependencies` 里加 `"dsh-screenshot-win": "link:<checkout>"`，
    在 `dsh.profile.bundles` 里加 `"dsh-screenshot-win"`（**bundle 出现在这个数组里才等于「已启用」**）；
-3. 用户级补丁 `C:\Users\lsnnn\.dsh\cordis.patch.yml` 保持为空（`[]`）——插件这一行由本 bundle 自带的
-   `cordis.patch.yml` 负责插入，两处都插会挂载两次。
+3. 用户级补丁 `<home>\cordis.patch.yml` 里**不要**再插入本插件那一行——插件这一行由本 bundle 自带的
+   `cordis.patch.yml` 负责插入，两处都插会挂载两次（该文件里放别的条目，比如 MCP 服务器，没有影响）。
 
-自检：
+自检（默认查 `web` profile，可在参数里指定别的名字）：
 
 ```powershell
 node tools\check-patch.mjs
 ```
 
-它会用真实的 `dsh-plugin-manager`/`dsh-app-boot` 断言：清单里有依赖、`bundles` 里已选中、
-包能被解析出 `dsh.bundle.patch`、补丁层里**只有一处**插入该行、合成后的 170 行里该行只出现一次。
+它会从 `$env:DSH_INSTALL_DIR` 找到正在运行的 DSH，用真实的 `dsh-plugin-manager`/`dsh-app-boot`
+断言：清单里有依赖、`bundles` 里已选中、包能被解析出 `dsh.bundle.patch`、补丁层里**只有一处**插入该行、
+合成后的行列表里该行只出现一次（行数按实际输出为准，脚本不写死）。
 
 关闭 / 卸载在方式 B 下等价于：从 `dsh.profile.bundles` 移除（关闭）或再从 `dependencies` 移除并删掉联接（卸载）。
 等 profile 能正常安装后，删掉这三处、改用方式 A 即可。
+
+### 改完代码怎么生效
+
+profile 里是**副本**，不会自动跟随本仓库。同步一次即可（默认 `web` profile，可传名字）：
+
+```powershell
+node tools\sync-profile.mjs            # = profile `web`
+node tools\sync-profile.mjs <profile>  # 指定 profile
+```
+
+它按 `package.json.files` 把内容覆盖进 `<profile>/node_modules\dsh-screenshot-win`，并把 mtime 刷成当前时间（客户端包版本号靠它算），已删除的文件也会从副本里删掉。两条规则：
+
+- **浏览器半**（`client/client.js`）：刷新页面即生效——`/dsh-screenshot-win/status` 返回的 `client.rev` 会变，可作为依据；
+- **宿主半**（`lib/index.js`、`scripts/*.ps1`）：进程启动时只导入过一次，同步后仍需**重启 DSH**。
+
+不想同步就重装：`plugin_manager action=remove_bundle target="dsh-screenshot-win"` 再 `install_bundle target="file:<checkout>"`（每次都会重跑 pnpm，慢）。
 
 宿主半的 JavaScript 只在启动时导入一次，**改动 `lib/index.js` 需要重启应用**；浏览器半每次加载页面都会从磁盘重新读取，**改动 `client/client.js` 只要刷新页面**。
 
@@ -200,7 +241,8 @@ node tools\check-patch.mjs # bundle 接线与补丁合成
 运行中还可以直接查询宿主半：
 
 ```powershell
-Invoke-WebRequest http://127.0.0.1:19387/dsh-screenshot-win/status
+# 端口就是正在跑的那个 GUI 的端口（当前这个 Web GUI 是 10929），不是固定值
+Invoke-WebRequest http://127.0.0.1:10929/dsh-screenshot-win/status
 ```
 
 返回插件版本、默认保存目录，以及浏览器半的状态（`client.bundle` 是否已登记、`client.advertised` 是否已进入页面启动名单）。
@@ -211,3 +253,4 @@ Invoke-WebRequest http://127.0.0.1:19387/dsh-screenshot-win/status
 - 框选模式需要真人拖拽；纯自动化环境可传 `-TimeoutSec` 观察取消路径。
 - 浏览器半的槽位注册只能刷新页面后在真实 GUI 中确认（本插件无法控制浏览器）。
 - 浏览器半若在页面加载时拿不到 locale 服务，会先按浏览器语言显示，并在下一次渲染时自动换成 DSH 的语言。
+- 工具行里的截图是本插件自绘的缩略图（经 owner 的 `loadImage` 取授权 URL），不复用官方 `tool.call.images` 图库——那是故意的：该子槽只能声明一次，复用会让注册直接抛错。

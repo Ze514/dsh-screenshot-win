@@ -10,6 +10,18 @@
  *   * an image row for the `screenshot` tool call (`tool.call.toolview` keyed by the
  *     tool name) so the model's own screenshots are visible in the conversation.
  *
+ * Compatibility notes for this revision:
+ *   * the tool row renders its pictures straight from the owner's `loadImage` instead of
+ *     declaring the `tool.call.images` child slot. That slot may be declared by exactly
+ *     one entry and the shipped `read_image` row already declares it, so a second
+ *     declaration throws during registration; on current DSH releases that would fail the
+ *     whole browser half. See `ScreenshotRow`.
+ *   * each registration is contained: `slots.inject` rethrows a synchronous registration
+ *     error, which would otherwise take down both entries and the tool row with them.
+ *   * `createDrafts` is called with its third argument resolved from the Session snapshot,
+ *     matching how the shipped composer decides between staging an upload and sending the
+ *     bytes inline (a subagent continuation refuses uploads).
+ *
  * The module only registers a lazy factory; every side effect happens in `apply`.
  * Styling uses host theme tokens (`--dsw-alias-*`) and no host Client package is
  * imported — only React, from the browser module table.
@@ -224,19 +236,39 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Whether the composer's Session accepts image uploads — `createDrafts`' third
+     * argument. An ordinary Session stages an upload and sends a receipt; a subagent
+     * continuation refuses uploads and sends the image bytes inline instead. The shipped
+     * composer derives this from the Session snapshot, so this mirrors it; without the
+     * selector hook (or on any lookup failure) the safe answer is "send it inline".
+     * @param useSession - the slot's `useSession` selector hook, when provided.
+     * @returns true only for an ordinary (non-subagent) Session.
+     */
+    function imageUploadsAllowed(useSession) {
+      if (typeof useSession !== "function") return false;
+      try {
+        const subagent = useSession((snapshot) => (snapshot === null || snapshot === undefined ? null : snapshot.subagent));
+        return subagent === null;
+      } catch {
+        return false;
+      }
+    }
+
+    /**
      * Hand one captured picture to the composer as a normal image draft.
      * @param file - the decoded image file.
      * @param sessionId - the session whose composer receives it.
      * @param inputActions - the composer's input actions from the slot props.
+     * @param uploadImages - whether that session stages image uploads (see {@link imageUploadsAllowed}).
      * @returns null on success, otherwise a short reason key.
      */
-    function insertDraft(file, sessionId, inputActions) {
+    function insertDraft(file, sessionId, inputActions, uploadImages) {
       const conversation = conversationService();
       if (conversation === undefined || typeof conversation.createDrafts !== "function") return "conversation";
       if (inputActions === undefined || inputActions === null || typeof inputActions.addAttachments !== "function") return "inputActions";
       let drafts;
       try {
-        drafts = conversation.createDrafts(sessionId, [file]);
+        drafts = conversation.createDrafts(sessionId, [file], uploadImages === true);
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
       }
@@ -336,6 +368,23 @@ window.__ModuleLoader__.load({
         wordBreak: "break-all",
       },
       caption: { fontSize: 12, color: T.subtle, wordBreak: "break-all" },
+      gallery: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 },
+      thumb: {
+        maxWidth: 240,
+        maxHeight: 180,
+        borderRadius: 7,
+        border: `1px solid ${T.border}`,
+        background: "rgba(0, 0, 0, 0.05)",
+        objectFit: "contain",
+      },
+      chip: {
+        display: "inline-block",
+        padding: "2px 6px",
+        borderRadius: 6,
+        border: `1px solid ${T.border}`,
+        color: T.subtle,
+        fontSize: 11,
+      },
     };
 
     const CameraIcon = () =>
@@ -361,6 +410,8 @@ window.__ModuleLoader__.load({
     function ScreenshotButton(props) {
       const inputActions = props === undefined ? undefined : props.inputActions;
       const sessionId = props === undefined ? undefined : props.sessionId;
+      /* Hook call, unconditional: the value only decides how a later capture is filed. */
+      const uploadImages = imageUploadsAllowed(props === undefined ? undefined : props.useSession);
       const [open, setOpen] = React.useState(false);
       const [anchor, setAnchor] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
@@ -421,7 +472,7 @@ window.__ModuleLoader__.load({
             return;
           }
           const file = dataUrlToFile(result.dataUrl, result.name || "screenshot.png", result.mediaType || "image/png");
-          const failure = insertDraft(file, sessionId, inputActions);
+          const failure = insertDraft(file, sessionId, inputActions, uploadImages);
           const saved = `${result.width}×${result.height} · ${tr("status.savedTo")} ${result.path}`;
           setStatus(failure === null
             ? { kind: "ok", text: `${tr("status.inserted")} · ${saved}` }
@@ -537,13 +588,20 @@ window.__ModuleLoader__.load({
     //#region tool row
 
     /**
-     * Render the `screenshot` tool call with the picture it produced, dispatching the
-     * shipped `tool.call.images` gallery declared as this entry's child slot.
+     * Render the `screenshot` tool call with the picture it produced.
+     *
+     * It deliberately does NOT declare the shipped `tool.call.images` child slot: that
+     * slot may be declared by exactly one entry, and the shipped `read_image` toolview
+     * already declares it, so declaring it here throws during registration and fails the
+     * browser half on every current DSH release. Resolving each picture through the
+     * owner's own `loadImage` keeps this row independent of that slot; with no loader (an
+     * older host) it falls back to naming the picture.
      * @param props - the tool call view props supplied by the Tool surface.
      * @returns the row element.
      */
     function ScreenshotRow(props) {
       const block = props === undefined ? undefined : props.block;
+      const load = props === undefined ? undefined : props.loadImage;
       const content = Array.isArray(block && block.content) ? block.content : [];
       const images = [];
       let caption = "";
@@ -555,21 +613,79 @@ window.__ModuleLoader__.load({
           caption = caption === "" ? part.text : `${caption}\n${part.text}`;
         }
       }
+
+      /* Resolved picture URLs by index; `undefined` is pending, `null` is a failed load. */
+      const [sources, setSources] = React.useState({});
+      const keys = images.map((image) => image.attachment.attachmentId).join("|");
+      React.useEffect(() => {
+        if (images.length === 0 || typeof load !== "function") return undefined;
+        let live = true;
+        images.forEach((image, index) => {
+          Promise.resolve(load(image.attachment)).then(
+            (url) => {
+              if (!live) return;
+              /* Keep the current object when this index already has its URL: the host
+                 re-runs an effect after every render, and a fresh object each time
+                 would render forever. */
+              setSources((current) => (typeof current[index] === "string" ? current : { ...current, [index]: url }));
+            },
+            () => {
+              if (!live) return;
+              setSources((current) => (current[index] === null ? current : { ...current, [index]: null }));
+            },
+          );
+        });
+        return () => {
+          live = false;
+        };
+        /* `keys` stands in for the image list: it changes exactly when the pictures do. */
+      }, [keys, load]);
+
       const children = [];
       if (caption !== "") {
         children.push(h("div", { key: "caption", style: { ...S.caption, marginBottom: images.length > 0 ? 8 : 0 } }, caption));
       }
-      if (images.length > 0 && typeof props.renderSlot === "function") {
-        children.push(props.renderSlot("tool.call.images", {
-          images,
-          loadImage: props.loadImage,
-          align: "start",
-        }));
+      if (images.length > 0) {
+        children.push(h("div", { key: "gallery", style: S.gallery }, images.map((image, index) => {
+          const label = `${image.attachment.name ?? "image"} · ${image.attachment.width}×${image.attachment.height}`;
+          const source = sources[index];
+          if (typeof load === "function" && typeof source === "string") {
+            return h("img", { key: `${image.attachment.attachmentId}-${index}`, src: source, alt: label, title: label, style: S.thumb });
+          }
+          return h("span", { key: `${image.attachment.attachmentId}-${index}`, style: S.chip, title: label }, label);
+        })));
       }
       return h("div", { style: { padding: "2px 0" } }, children);
     }
 
     //#endregion
+
+    /**
+     * Register one slot entry with its failure contained to that entry.
+     *
+     * `slots.inject` runs its factory inside a Cordis effect and rethrows a synchronous
+     * registration error. Letting it escape would fail the whole browser half, taking the
+     * composer button down with the tool row (or the reverse). A bad registration must cost
+     * only the entry it belongs to.
+     * @param ctx - the Client plugin context that owns the slot registry.
+     * @param owner - the slot this entry depends on.
+     * @param definition - the register options for that slot's dialect.
+     * @param component - the entry's component.
+     */
+    function contribute(ctx, owner, definition, component) {
+      try {
+        ctx.slots.inject(owner, () => {
+          try {
+            return ctx.slots.register(definition, component);
+          } catch (error) {
+            console.warn(`dsh-screenshot-win: registering "${definition.name}" failed:`, error);
+            return () => {};
+          }
+        });
+      } catch (error) {
+        console.warn(`dsh-screenshot-win: injecting "${owner}" failed:`, error);
+      }
+    }
 
     /**
      * Register the composer button and the screenshot tool row.
@@ -579,17 +695,16 @@ window.__ModuleLoader__.load({
       pluginCtx = ctx;
       tr = makeTranslator(ctx);
 
-      ctx.slots.inject("conversation.input.left", () => ctx.slots.register({
+      contribute(ctx, "conversation.input.left", {
         name: "conversation.input.left",
         id: "dsh-screenshot-win",
         order: 40,
-      }, ScreenshotButton));
+      }, ScreenshotButton);
 
-      ctx.slots.inject("tool.call.toolview", () => ctx.slots.register({
+      contribute(ctx, "tool.call.toolview", {
         name: "tool.call.toolview",
         key: "screenshot",
-        children: { "tool.call.images": { kind: "single", scope: "session" } },
-      }, ScreenshotRow));
+      }, ScreenshotRow);
     }
 
     return {

@@ -4,10 +4,16 @@
  *
  * Skips anything interactive (region capture needs the user at the screen).
  */
-import { statSync } from "node:fs";
+import { mkdtempSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const mod = await import("../lib/index.js");
 const failures = [];
+
+/* The capture layer really writes files: default to a throwaway directory instead of a
+   hard-coded machine workspace. Override with DSH_SCREENSHOT_TEST_WORKSPACE. */
+const WORKSPACE = process.env.DSH_SCREENSHOT_TEST_WORKSPACE ?? mkdtempSync(path.join(os.tmpdir(), "dsh-screenshot-e2e-"));
 
 const check = (label, condition, detail) => {
   if (condition) console.log(`  ok   ${label}`);
@@ -32,7 +38,7 @@ const exec = {
   name: "screenshot",
   arguments: {},
   signal: undefined,
-  agent: { session: { header: { cwd: "E:\\GAME\\Kingdom Rush6" } } },
+  agent: { session: { header: { cwd: WORKSPACE } } },
 };
 
 console.log("list_windows");
@@ -50,7 +56,7 @@ console.log("screen capture");
 const screen = await tool.execute({ mode: "screen", max_width: 640, save_path: "screenshots/e2e-screen.png" }, exec);
 check("returns ok", screen.mode === "screen", JSON.stringify(screen));
 check("downscaled to the requested width", screen.width === 640, `width=${screen.width}`);
-check("saved inside the session workspace", screen.path === "E:\\GAME\\Kingdom Rush6\\screenshots\\e2e-screen.png", screen.path);
+check("saved inside the session workspace", screen.path === path.join(WORKSPACE, "screenshots", "e2e-screen.png"), screen.path);
 try {
   const info = statSync(screen.path);
   check("file exists on disk", info.size === screen.bytes, `disk=${info.size} reported=${screen.bytes}`);

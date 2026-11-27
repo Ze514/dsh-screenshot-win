@@ -1,6 +1,6 @@
 {
   "name": "dsh-screenshot-win",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "DSH 屏幕截图插件：聊天输入框的相机按钮 + Agent 可调用的 screenshot 工具（框选区域 / 指定窗口 / 整屏）。截图直接进入对话，并保存到工作区。",
   "keywords": [
@@ -38,12 +38,18 @@
     "client",
     "scripts",
     "locale",
+    "tools",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "engines": {
+    "dsh": ">=0.2.2-rc.1 <0.3.0",
     "node": "^22.19.0 || >=24.0.0"
+  },
+  "scripts": {
+    "sync": "node tools/sync-profile.mjs",
+    "check": "node tools/check-patch.mjs"
   },
   "os": [
     "win32"

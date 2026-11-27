@@ -4,10 +4,24 @@
 //   node asar.mjs cat <innerPath>                   -> print one file to stdout
 //   node asar.mjs grep <regex> [innerPathPrefix]    -> search file contents, print hits
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
-const ASAR =
-  process.env.DSH_ASAR ??
-  "C:\\Users\\lsnnn\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar";
+/** Candidate Electron shell locations; `DSH_ASAR` overrides and may name a directory-less file. */
+function candidates() {
+  const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+  return [
+    process.env.DSH_ASAR,
+    path.join(localAppData, "Programs", "DSH", "resources", "app.asar"),
+    path.join(localAppData, "Programs", "DeepSeek Harness", "resources", "app.asar"),
+  ].filter((value) => typeof value === "string" && value !== "");
+}
+
+const ASAR = candidates().find((candidate) => fs.existsSync(candidate));
+if (ASAR === undefined) {
+  console.error(`no Electron ASAR found; checked:\n  ${candidates().join("\n  ")}\nset DSH_ASAR to the app.asar path.`);
+  process.exit(2);
+}
 
 function loadIndex() {
   const fd = fs.openSync(ASAR, "r");

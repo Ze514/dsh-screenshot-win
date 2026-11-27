@@ -9,11 +9,13 @@
  *   * the factory imports only `react` (the practices rule forbids loading host
  *     Client packages);
  *   * `apply` registers the composer button and the tool row on the exact slots,
- *     with the `id`/`key`/`children` dialect each slot expects;
+ *     with the `id`/`key` dialect each slot expects, and contains a failed registration
+ *     to the entry that caused it;
  *   * the button opens its menu, calls the right routes with `session_id`, hands
  *     the picture to `conversation.createDrafts` + `inputActions.addAttachments`,
  *     and reports success, rejection, cancellation and listing failures;
- *   * the tool row forwards image attachments to `tool.call.images`.
+ *   * the tool row draws the picture itself through the owner's `loadImage` instead of
+ *     declaring the shipped `tool.call.images` child slot.
  *
  * It cannot replace looking at the real GUI: no browser is involved.
  */
@@ -21,7 +23,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
-const ORIGIN = "http://127.0.0.1:19387";
+/* Synthetic fixtures, not machine paths: this harness has no server and touches no disk.
+   Override either when replaying against a live profile. */
+const ORIGIN = process.env.DSH_SCREENSHOT_TEST_ORIGIN ?? "http://127.0.0.1:19387";
+const SAVED_PATH = process.env.DSH_SCREENSHOT_TEST_SAVED_PATH ?? "C:/workspace/screenshots/shot-test.png";
 const CODE = readFileSync(new URL("../client/client.js", import.meta.url), "utf8");
 
 /* ------------------------------------------------------------------ React --- */
@@ -280,7 +285,7 @@ async function run() {
     calls,
     capture: async (body) => ({
       ok: true,
-      path: "E:\\GAME\\Kingdom Rush6\\screenshots\\shot-test.png",
+      path: SAVED_PATH,
       mode: body === undefined ? "region" : body.mode,
       width: 1280,
       height: 720,
@@ -325,8 +330,8 @@ async function run() {
     get(name) {
       if (name === "conversation") {
         return {
-          createDrafts(sessionId, files) {
-            draftsMade.push({ sessionId, files });
+          createDrafts(sessionId, files, uploadImages) {
+            draftsMade.push({ sessionId, files, uploadImages });
             return files.map((file, index) => ({ id: `draft-${index}`, file }));
           },
           releaseDraftAttachments(drafts) {
@@ -384,14 +389,14 @@ async function run() {
     assert.equal(typeof entry.component, "function");
   });
 
-  await check("tool row registration uses the tool name as key and declares the image child", () => {
+  await check("tool row registration uses the tool name as key and declares no child slot", () => {
     const entry = registered.find((item) => item.definition.name === "tool.call.toolview");
     assert.ok(entry !== undefined, "tool.call.toolview was not registered");
     assert.equal(entry.definition.key, "screenshot");
-    assert.equal(
-      JSON.stringify(entry.definition.children),
-      JSON.stringify({ "tool.call.images": { kind: "single", scope: "session" } }),
-    );
+    /* `tool.call.images` may be declared by exactly one entry (the shipped read_image
+       row already declares it); declaring it here throws during registration. */
+    assert.equal(entry.definition.children, undefined);
+    assert.equal(entry.definition.id, undefined);
   });
 
   const button = registered.find((item) => item.definition.name === "conversation.input.left");
@@ -406,7 +411,11 @@ async function run() {
     },
   };
 
-  const instance = mount(button.component, { inputActions, sessionId: "session-1" });
+  const instance = mount(button.component, {
+    inputActions,
+    sessionId: "session-1",
+    useSession: (selector) => selector({ subagent: null }),
+  });
 
   await check("locale dictionaries registered for zh and en", () => {
     /* Published on first use, not at apply time — the mount above is what registers them. */
@@ -453,6 +462,7 @@ async function run() {
   await check("hands a real image File to createDrafts and adds the draft", () => {
     assert.equal(draftsMade.length, 1, "createDrafts was not called exactly once");
     assert.equal(draftsMade[0].sessionId, "session-1");
+    assert.equal(draftsMade[0].uploadImages, true, "an ordinary Session must stage the image upload");
     const file = draftsMade[0].files[0];
     assert.equal(file.type, "image/png");
     assert.equal(file.name, "shot-test.png");
@@ -461,11 +471,25 @@ async function run() {
     assert.equal(released.length, 0, "nothing may be released after a successful insert");
   });
 
+  await check("sends the bytes inline for a subagent continuation", async () => {
+    const draftsBefore = draftsMade.length;
+    const subagentView = mount(button.component, {
+      inputActions,
+      sessionId: "session-1",
+      useSession: (selector) => selector({ subagent: "subagent-address" }),
+    });
+    must(subagentView.tree, (element) => element.props["aria-label"] === "截图", "no camera button").props.onClick();
+    find(subagentView.tree, buttonByText("整个屏幕")).props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(draftsMade.length, draftsBefore + 1, "no capture was filed for the subagent session");
+    assert.equal(draftsMade[draftsMade.length - 1].uploadImages, false);
+  });
+
   await check("reports success with size and saved path", () => {
     const text = textOf(instance.tree);
     assert.equal(text.includes("已插入截图"), true, `toast was: ${text}`);
     assert.equal(text.includes("1280×720"), true, `toast was: ${text}`);
-    assert.equal(text.includes("screenshots\\shot-test.png"), true, `toast was: ${text}`);
+    assert.equal(text.includes(SAVED_PATH), true, `toast was: ${text}`);
   });
 
   await check("window submenu loads the window list and captures by hwnd", async () => {
@@ -495,7 +519,7 @@ async function run() {
       await new Promise((resolve) => setTimeout(resolve, 20));
       const text = textOf(instance.tree);
       assert.equal(text.includes("无法插入到输入框"), true, `toast was: ${text}`);
-      assert.equal(text.includes("screenshots\\shot-test.png"), true, `toast was: ${text}`);
+      assert.equal(text.includes(SAVED_PATH), true, `toast was: ${text}`);
       assert.equal(released.length, before + 1, "the rejected draft must be released");
     } finally {
       rejectAttachments.value = false;
@@ -537,30 +561,32 @@ async function run() {
     assert.equal(text.includes("读取窗口列表失败"), true, `toast was: ${text}`);
   });
 
-  await check("tool row forwards the image attachment to tool.call.images", () => {
+  await check("tool row draws the picture through the owner loader, without a child slot", async () => {
     const attachment = { attachmentId: "abc", mediaType: "image/png", bytes: 10, width: 4, height: 3, name: "a.png" };
-    const dispatched = [];
-    const tree = row.component({
+    const view = mount(row.component, {
       block: { content: [{ type: "text", text: "captured the desktop" }, { type: "image", attachment }] },
-      loadImage: () => Promise.resolve("blob:x"),
-      renderSlot: (name, props) => {
-        dispatched.push({ name, props });
-        return { type: "gallery", props: {} };
-      },
+      loadImage: (ref) => Promise.resolve(`blob:${ref.attachmentId}`),
     });
-    assert.equal(dispatched.length, 1);
-    assert.equal(dispatched[0].name, "tool.call.images");
-    assert.equal(JSON.stringify(dispatched[0].props.images), JSON.stringify([{ attachment }]));
-    assert.equal(dispatched[0].props.align, "start");
-    assert.equal(textOf(tree).includes("captured the desktop"), true);
+    assert.equal(textOf(view.tree).includes("captured the desktop"), true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const img = must(view.tree, (element) => element.type === "img", "no <img> rendered from the loader");
+    assert.equal(img.props.src, "blob:abc");
+    assert.equal(img.props.alt, "a.png · 4×3");
+  });
+
+  await check("tool row falls back to chips when no loader is supplied", () => {
+    const tree = mount(row.component, {
+      block: { content: [{ type: "image", attachment: { attachmentId: "abc", mediaType: "image/png", bytes: 10, width: 4, height: 3, name: "a.png" } }] },
+    }).tree;
+    assert.equal(textOf(tree).includes("a.png · 4×3"), true);
   });
 
   await check("tool row survives a text-only or empty tool result", () => {
-    const textOnly = row.component({ block: { content: [{ type: "text", text: "no image here" }] } });
+    const textOnly = mount(row.component, { block: { content: [{ type: "text", text: "no image here" }] } }).tree;
     assert.equal(textOf(textOnly).includes("no image here"), true);
-    const empty = row.component({ block: {} });
+    const empty = mount(row.component, { block: {} }).tree;
     assert.ok(empty !== null && empty !== undefined);
-    const nothing = row.component({});
+    const nothing = mount(row.component, {}).tree;
     assert.ok(nothing !== null && nothing !== undefined);
   });
 
@@ -663,6 +689,38 @@ async function run() {
       (element) => element.props["aria-label"] === "截图",
       "the language derived from the browser was ignored",
     );
+  });
+
+  await check("a failed slot registration is contained to that entry", () => {
+    const failingSandbox = makeSandbox({
+      calls: [],
+      capture: async () => ({ ok: false, cancelled: true }),
+      windows: async () => ({ ok: true, windows: [] }),
+    });
+    const failingMod = loadModule(failingSandbox).factory(requireStub);
+    const registeredNames = [];
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...parts) => warnings.push(parts.join(" "));
+    try {
+      failingMod.apply({
+        get: () => undefined,
+        locale: { register() {}, bind: () => (key) => key, getLocale: () => ({ active: "zh" }) },
+        slots: {
+          inject(_owner, factory) {
+            factory();
+          },
+          register(definition) {
+            if (definition.name === "tool.call.toolview") throw new Error('slot "tool.call.images" is already declared');
+            registeredNames.push(definition.name);
+          },
+        },
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.deepEqual(registeredNames, ["conversation.input.left"], "the composer button must survive a tool-row failure");
+    assert.equal(warnings.length, 1, "the failure must be reported, not swallowed silently");
   });
 
   await check("requires only react", () => {
