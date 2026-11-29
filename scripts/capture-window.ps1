@@ -40,10 +40,12 @@ if ($Hwnd -eq 0) {
         $rx = $null
         try { $rx = [regex]::new($Title, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) } catch { Fail "invalid -Title regex: $($_.Exception.Message)" }
         $match = $wins | Where-Object { $rx.IsMatch($_.title) } | Select-Object -First 1
+        if (-not $match) { $match = @(Get-DshWindows -All | Where-Object { $rx.IsMatch($_.title) }) | Select-Object -First 1 }
         if (-not $match) { Fail "no window title matches /$Title/" }
         $Hwnd = $match.hwnd
     } elseif ($Process) {
         $match = $wins | Where-Object { $_.process -like "*$Process*" } | Select-Object -First 1
+        if (-not $match) { $match = @(Get-DshWindows -All | Where-Object { $_.process -like "*$Process*" }) | Select-Object -First 1 }
         if (-not $match) { Fail "no window belongs to process '$Process'" }
         $Hwnd = $match.hwnd
     } else {
@@ -62,6 +64,21 @@ if ($Focus) {
         $info = @(Get-DshWindows -All | Where-Object { $_.hwnd -eq $Hwnd }) | Select-Object -First 1
     } catch { }
 }
+
+# A minimized window has no usable frame: DWM reports a thumbnail-sized rectangle and
+# PrintWindow happily renders that caption strip, so the capture silently degrades to a
+# ~146x28 sliver. Restore only on request and refuse otherwise.
+$iconic = $false
+try { $iconic = [DshShot.Win]::IsIconic([IntPtr]::new($Hwnd)) } catch { }
+if ($iconic -and $Focus) {
+    try {
+        [void][DshShot.Win]::ShowWindow([IntPtr]::new($Hwnd), 9)   # SW_RESTORE
+        Start-Sleep -Milliseconds 350
+        $iconic = [DshShot.Win]::IsIconic([IntPtr]::new($Hwnd))
+        $info = @(Get-DshWindows -All | Where-Object { $_.hwnd -eq $Hwnd }) | Select-Object -First 1
+    } catch { }
+}
+if ($iconic) { Fail "window hwnd $Hwnd is minimized — pass -Focus to restore it before capture" }
 
 try { $res = New-DshWindowBitmap -Hwnd $Hwnd -AllowScreenFallback:$ScreenFallback }
 catch { Fail "$($_.Exception.Message)" }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-screenshot-win",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "DSH 屏幕截图插件：聊天输入框的相机按钮 + Agent 可调用的 screenshot 工具（框选区域 / 指定窗口 / 整屏）。截图直接进入对话，并保存到工作区。",
   "keywords": [

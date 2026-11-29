@@ -147,7 +147,7 @@ node tools\sync-profile.mjs <profile>  # 指定 profile
 | `mode` | `region`（默认，屏幕上框选）/ `screen`（整屏）/ `window`（指定窗口） |
 | `out` | 输出文件；默认 `<会话工作区>/screenshots/shot-<时间戳>.png` |
 | `hwnd` / `window` / `process` / `active` | 指定窗口（句柄 / 标题正则 / 进程名 / 当前前台窗口） |
-| `focus` | 截图前先前置该窗口 |
+| `focus` | 截图前先把目标窗口**还原并前置**（mode 'window'）。目标是最小化状态时必须带它，否则采集会明确报错而不是返回一条标题栏细条 |
 | `screen_fallback` | PrintWindow 失败时回退到屏幕拷贝 |
 | `monitor` / `x` / `y` / `width` / `height` | 整屏模式的显示器与矩形范围 |
 | `scale` / `max_width` / `format` / `quality` | 缩放与编码 |
